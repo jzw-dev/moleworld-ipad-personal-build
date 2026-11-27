@@ -1,0 +1,372 @@
+# SPDX-License-Identifier: MPL-2.0
+# Save this file at .github/workflows/build-ipad.yml in an empty PUBLIC repository.
+# It fetches the pinned public source; no Apple credentials or uploaded game files are used.
+name: Build MoleWorld for iPad
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: moleworld-ipad-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    # Public standard runners are free; skip private repositories to avoid billed compute.
+    if: ${{ github.event.repository.private == false }}
+    runs-on: macos-26
+    timeout-minutes: 90
+    steps:
+      - name: Fetch audited iOS source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          repository: moleworld-dev/MoleWorld-5.5.0-touchHLE-offline
+          ref: 637105ff039cb839d7f85df1be5e44443b94783d
+          path: source
+          persist-credentials: false
+          fetch-depth: 1
+          lfs: false
+
+      - name: Write the auditable packaging helper
+        shell: bash
+        run: |
+          cat > "$RUNNER_TEMP/moleworld_ios.py" <<'MOLEWORLD_PY'
+          # SPDX-License-Identifier: MPL-2.0
+          """Personal iPad packaging for a pinned MoleWorld/touchHLE source revision.
+          
+          No developer credentials are used. The resulting IPA requires local re-signing.
+          Structural verification does not establish successful execution on an iPad.
+          """
+          from __future__ import annotations
+          
+          import argparse
+          import difflib
+          import hashlib
+          import io
+          import json
+          import os
+          from pathlib import Path
+          import plistlib
+          import shutil
+          import struct
+          import subprocess
+          import sys
+          import tempfile
+          import zipfile
+          
+          REPOSITORY = "moleworld-dev/MoleWorld-5.5.0-touchHLE-offline"
+          REVISION = "637105ff039cb839d7f85df1be5e44443b94783d"
+          GAME_SHA256 = "34dcb50ae0091ed32d29ef6982f6a9b3a81e08a398ccd5d00ae0d5341dba923b"
+          ENGINE_PATH = Path("fresh-port/20-touchHLE-src/touchHLE")
+          GAME_PATH = Path("fresh-port/01-cracked/Payload/MoleWorld.app")
+          APP_NAME = "MoleWorldHD"
+          LFS_PREFIX = b"version https://git-lfs.github.com/spec/v1"
+          
+          
+          def require(condition, message):
+              if not condition:
+                  raise ValueError(message)
+          
+          
+          def sha256(data):
+              return hashlib.sha256(data).hexdigest()
+          
+          
+          def macho(data, *, guest=False):
+              """Validate a thin ARM Mach-O, including device versus simulator platform."""
+              require(len(data) >= 32, "Truncated Mach-O")
+              magic, cpu, subtype, filetype, ncmds, sizeofcmds, flags = struct.unpack_from("<7I", data)
+              expected_magic = 0xFEEDFACE if guest else 0xFEEDFACF
+              require(magic == expected_magic, "Expected a thin 32-bit guest / 64-bit host Mach-O")
+              require(cpu == (12 if guest else 0x0100000C), "Wrong CPU architecture")
+              require(filetype == 2, "Expected an executable, not a library")
+              pos = 28 if guest else 32
+              end = pos + sizeofcmds
+              require(end <= len(data), "Truncated load commands")
+              platforms, encrypted, deps = [], [], []
+              for _ in range(ncmds):
+                  require(pos + 8 <= end, "Truncated load command")
+                  cmd, size = struct.unpack_from("<2I", data, pos)
+                  require(size >= 8 and pos + size <= end, "Invalid load command size")
+                  if cmd == 0x32:
+                      require(size >= 24, "Invalid LC_BUILD_VERSION")
+                      platforms.append(struct.unpack_from("<I", data, pos + 8)[0])
+                  elif cmd == 0x25:
+                      platforms.append(2)  # LC_VERSION_MIN_IPHONEOS
+                  elif cmd in (0x21, 0x2C):
+                      require(size >= 20, "Invalid encryption command")
+                      encrypted.append(struct.unpack_from("<I", data, pos + 16)[0])
+                  elif cmd in (0xC, 0x80000018, 0x8000001F, 0x80000023):
+                      require(size >= 24, "Invalid dylib command")
+                      nameoff = struct.unpack_from("<I", data, pos + 8)[0]
+                      require(24 <= nameoff < size, "Invalid dylib name offset")
+                      name = data[pos + nameoff:pos + size].split(b"\0", 1)[0].decode()
+                      deps.append(name)
+                  pos += size
+              require(pos == end, "Load command count/size mismatch")
+              require(not any(encrypted), "Executable is still FairPlay encrypted")
+              if not guest:
+                  require(platforms and all(p == 2 for p in platforms), "Host is not an iOS DEVICE executable")
+                  require(all(d.startswith(("/usr/lib/", "/System/Library/Frameworks/")) for d in deps),
+                          "Unexpected non-system host dynamic library")
+              return {"architecture": "armv7" if guest else "arm64", "cpu_subtype": subtype,
+                      "platforms": platforms, "cryptid": encrypted, "dynamic_libraries": deps}
+          
+          
+          def audit_source(root):
+              engine, game = root / ENGINE_PATH, root / GAME_PATH
+              info = plistlib.loads((game / "Info.plist").read_bytes())
+              require(info.get("CFBundleIdentifier") == "com.taomee.MoleWorld", "Wrong game bundle")
+              require(info.get("CFBundleVersion") == "5.5.0", "This kit requires game version 5.5.0")
+              require(2 in info.get("UIDeviceFamily", []), "Guest has no iPad support")
+              binary = (game / info["CFBundleExecutable"]).read_bytes()
+              details = macho(binary, guest=True)
+              require(sha256(binary) == GAME_SHA256, "Game executable differs from audited 5.5.0 baseline")
+              required = [game, engine / "touchHLE_fonts", engine / "touchHLE_dylibs"]
+              for directory in required:
+                  require(directory.is_dir(), f"Missing resource directory: {directory}")
+                  for file in directory.rglob("*"):
+                      if file.is_file() and file.stat().st_size < 1024:
+                          require(not file.read_bytes().startswith(LFS_PREFIX), f"Unfetched LFS pointer: {file}")
+              require(bool(list((engine / "touchHLE_fonts").glob("*.otf"))), "Missing game fonts")
+              require(bool(list((engine / "touchHLE_dylibs").glob("*.dylib"))), "Missing guest libraries")
+              require((engine / "touchHLE_default_options.txt").is_file(), "Missing default options")
+              require((engine / "res/icon.png").is_file(), "Missing app icon")
+              paths = (engine / "src/paths.rs").read_text(encoding="utf-8")
+              require("open_from_dylibs_zip" in paths, "Use the pinned iOS branch; main lacks zipped library loading")
+              scene = (engine / "vendor/SDL/src/video/uikit/SDL_uikitappdelegate.m").read_text(encoding="utf-8")
+              require("@implementation SDLUIKitSceneDelegate" in scene, "Missing SDL scene lifecycle implementation")
+              return {"game_version": info["CFBundleVersion"], "game_sha256": sha256(binary),
+                      "game_file_count": sum(f.is_file() for f in game.rglob("*")), "guest": details}
+          
+          
+          def prepare(root):
+              result = audit_source(root)
+              lib = root / ENGINE_PATH / "src/lib.rs"
+              original = lib.read_text(encoding="utf-8")
+              module = '#[cfg(target_os = "ios")]\npub mod mole_jitprobe;\n'
+              call = "    crate::mole_jitprobe::probe();\n"
+              require(original.count(module) == 1 and original.count(call) == 1,
+                      "Unexpected source state: JIT-probe patch did not match exactly")
+              modified = original.replace(module, "// Personal interpreter build: omit the optional JIT memory probe.\n")
+              modified = modified.replace(call, "    // No JIT-memory probing in the personal interpreter build.\n")
+              with lib.open("w", encoding="utf-8", newline="\n") as file:
+                  file.write(modified)
+              diff = "".join(difflib.unified_diff(original.splitlines(True), modified.splitlines(True),
+                                                fromfile="a/" + str(ENGINE_PATH / "src/lib.rs").replace("\\", "/"),
+                                                tofile="b/" + str(ENGINE_PATH / "src/lib.rs").replace("\\", "/")))
+              (root / "personal-ipad.patch").write_text(diff, encoding="utf-8")
+              (root / "source-audit.json").write_text(json.dumps(result, indent=2), encoding="utf-8")
+              return result
+          
+          
+          def zip_tree(source, destination, prefix, *, stored=False):
+              compression = zipfile.ZIP_STORED if stored else zipfile.ZIP_DEFLATED
+              with zipfile.ZipFile(destination, "w", compression=compression, allowZip64=True) as archive:
+                  for file in sorted(source.rglob("*")):
+                      if file.is_file() and file.name != ".DS_Store" and not file.name.endswith(".decoded.plist"):
+                          archive.write(file, prefix + file.relative_to(source).as_posix())
+          
+          
+          def app_plist():
+              orientations = ["UIInterfaceOrientationLandscapeLeft", "UIInterfaceOrientationLandscapeRight"]
+              return {
+                  "CFBundleExecutable": APP_NAME,
+                  "CFBundleIdentifier": "org.touchhle.moleworldhd.personal",
+                  "CFBundleName": APP_NAME, "CFBundleDisplayName": "摩尔庄园HD",
+                  "CFBundleVersion": "1", "CFBundleShortVersionString": "5.5.0",
+                  "CFBundlePackageType": "APPL", "CFBundleInfoDictionaryVersion": "6.0",
+                  "CFBundleSupportedPlatforms": ["iPhoneOS"], "LSRequiresIPhoneOS": True,
+                  "MinimumOSVersion": "15.0", "UIDeviceFamily": [2],
+                  "UIRequiredDeviceCapabilities": ["arm64"], "UIRequiresFullScreen": True,
+                  "UIStatusBarHidden": True, "UILaunchScreen": {},
+                  "UIFileSharingEnabled": True, "LSSupportsOpeningDocumentsInPlace": True,
+                  "UISupportedInterfaceOrientations": orientations,
+                  "UISupportedInterfaceOrientations~ipad": orientations,
+                  "UIApplicationSceneManifest": {
+                      "UIApplicationSupportsMultipleScenes": False,
+                      "UISceneConfigurations": {"UIWindowSceneSessionRoleApplication": [{
+                          "UISceneConfigurationName": "SDLSceneConfiguration",
+                          "UISceneDelegateClassName": "SDLUIKitSceneDelegate"}]},
+                  },
+                  "CFBundleIcons~ipad": {"CFBundlePrimaryIcon": {
+                      "CFBundleIconFiles": ["AppIcon76x76", "AppIcon83.5x83.5"]}},
+              }
+          
+          
+          def verify_ipa(ipa):
+              require(zipfile.is_zipfile(ipa), "Not an IPA ZIP archive (possibly a Git LFS pointer)")
+              prefix = "Payload/MoleWorldHD.app/"
+              with zipfile.ZipFile(ipa) as archive:
+                  require(archive.testzip() is None, "Corrupt IPA ZIP entry")
+                  names = archive.namelist()
+                  require(len(names) == len(set(names)), "Duplicate IPA paths")
+                  require(all(name.startswith(prefix) and ".." not in name.split("/") for name in names),
+                          "Unexpected IPA path")
+                  info = plistlib.loads(archive.read(prefix + "Info.plist"))
+                  require(info["CFBundleExecutable"] == APP_NAME, "Wrong host executable name")
+                  require(info.get("CFBundleSupportedPlatforms") == ["iPhoneOS"], "Wrong bundle platform")
+                  require(info.get("UIDeviceFamily") == [2], "Expected iPad app")
+                  require(info.get("UIFileSharingEnabled"), "Save export is disabled")
+                  configs = info.get("UIApplicationSceneManifest", {}).get("UISceneConfigurations", {})
+                  scenes = configs.get("UIWindowSceneSessionRoleApplication", [])
+                  require(scenes and scenes[0].get("UISceneDelegateClassName") == "SDLUIKitSceneDelegate",
+                          "Missing scene lifecycle manifest")
+                  host = macho(archive.read(prefix + APP_NAME))
+                  with zipfile.ZipFile(io.BytesIO(archive.read(prefix + "MoleWorld.ipa"))) as guest:
+                      require(guest.testzip() is None, "Corrupt embedded game")
+                      data = guest.read("Payload/MoleWorld.app/MoleWorld")
+                      require(sha256(data) == GAME_SHA256, "Embedded game binary changed")
+                      macho(data, guest=True)
+                  require(not any(n.endswith(".dylib") for n in names), "Loose guest Mach-O library in host app")
+                  with zipfile.ZipFile(io.BytesIO(archive.read(prefix + "touchHLE_dylibs.zip"))) as dylibs:
+                      require(dylibs.testzip() is None and dylibs.namelist(), "Invalid guest-library archive")
+                      for name in dylibs.namelist():
+                          require("/" not in name and name.endswith(".dylib"), "Invalid guest-library entry")
+                          require(not dylibs.read(name).startswith(LFS_PREFIX), "Guest library is an LFS pointer")
+                  require(prefix + "touchHLE_fonts/NotoSansSC-Regular.otf" in names, "Missing Chinese font")
+              return {"archive_structure_verified": True, "host": host, "game_sha256": GAME_SHA256,
+                      "ipad_runtime_tested": False, "requires_local_developer_signing": True,
+                      "ipa_sha256": sha256(ipa.read_bytes()), "ipa_bytes": ipa.stat().st_size}
+          
+          
+          def package(root, output):
+              require(sys.platform == "darwin", "Packaging/signature verification requires macOS with Xcode")
+              audit_source(root)
+              engine = root / ENGINE_PATH
+              lib = (engine / "src/lib.rs").read_text(encoding="utf-8")
+              require("crate::mole_jitprobe::probe();" not in lib, "Run prepare first")
+              exe = engine / "target/aarch64-apple-ios/release/touchHLE"
+              macho(exe.read_bytes())
+              output.mkdir(parents=True, exist_ok=True)
+              with tempfile.TemporaryDirectory(prefix="moleworld-ipad-", dir=output) as temp:
+                  stage = Path(temp)
+                  app = stage / "Payload" / (APP_NAME + ".app")
+                  app.mkdir(parents=True)
+                  shutil.copy2(exe, app / APP_NAME)
+                  (app / APP_NAME).chmod(0o755)
+                  shutil.copytree(engine / "touchHLE_fonts", app / "touchHLE_fonts")
+                  shutil.copy2(engine / "touchHLE_default_options.txt", app)
+                  libs = app / "touchHLE_dylibs"
+                  libs.mkdir()
+                  with zipfile.ZipFile(app / "touchHLE_dylibs.zip", "w", zipfile.ZIP_DEFLATED) as archive:
+                      for file in sorted((engine / "touchHLE_dylibs").iterdir()):
+                          if file.is_file() and file.suffix == ".dylib":
+                              archive.write(file, file.name)
+                          elif file.is_file():
+                              shutil.copy2(file, libs)
+                  zip_tree(root / GAME_PATH, app / "MoleWorld.ipa", "Payload/MoleWorld.app/", stored=True)
+                  for name, size in [("AppIcon76x76.png", 76), ("AppIcon76x76@2x.png", 152),
+                                     ("AppIcon83.5x83.5@2x.png", 167)]:
+                      subprocess.run(["sips", "-z", str(size), str(size), str(engine / "res/icon.png"),
+                                      "--out", str(app / name)], check=True, stdout=subprocess.DEVNULL)
+                  (app / "Info.plist").write_bytes(plistlib.dumps(app_plist()))
+                  for name in ["LICENSE", "NOTICE.md"]:
+                      shutil.copy2(root / name, app / name)
+                  subprocess.run(["codesign", "--force", "--sign", "-", "--timestamp=none", str(app)], check=True)
+                  subprocess.run(["codesign", "--verify", "--strict", "--verbose=2", str(app)], check=True)
+                  ent = subprocess.run(["codesign", "-d", "--entitlements", ":-", str(app)],
+                                       check=True, capture_output=True).stdout.strip()
+                  require(not ent or not plistlib.loads(ent), "Unexpected host entitlements in no-JIT package")
+                  ipa = output / "MoleWorldHD-iPad-arm64-resign.ipa"
+                  zip_tree(app, ipa, "Payload/MoleWorldHD.app/")
+              verification = verify_ipa(ipa)
+              verification.update({"repository": REPOSITORY, "revision": REVISION,
+                                   "cpu_backend": "cpu_interpreter", "signing": "ad-hoc; local re-sign required",
+                                   "codesign_verified_on_build_host": True})
+              (output / "verification.json").write_text(json.dumps(verification, indent=2), encoding="utf-8")
+              (output / "SHA256SUMS.txt").write_text(f"{verification['ipa_sha256']}  {ipa.name}\n", encoding="utf-8")
+              for name in ["LICENSE", "NOTICE.md", "source-audit.json", "personal-ipad.patch"]:
+                  shutil.copy2(root / name, output / name)
+              return verification
+          
+          
+          def main():
+              parser = argparse.ArgumentParser()
+              parser.add_argument("command", choices=["audit", "prepare", "package", "verify"])
+              parser.add_argument("path", type=Path)
+              parser.add_argument("--output", type=Path)
+              args = parser.parse_args()
+              target = args.path.resolve()
+              if args.command == "audit":
+                  result = audit_source(target)
+              elif args.command == "prepare":
+                  result = prepare(target)
+              elif args.command == "verify":
+                  result = verify_ipa(target)
+              else:
+                  require(args.output is not None, "package requires --output")
+                  result = package(target, args.output.resolve())
+              print(json.dumps(result, indent=2, ensure_ascii=False))
+          
+          
+          if __name__ == "__main__":
+              main()
+          MOLEWORLD_PY
+
+      - name: Build arm64 interpreter and package iPad app
+        shell: bash
+        run: |
+          #!/usr/bin/env bash
+          # SPDX-License-Identifier: MPL-2.0
+          set -euo pipefail
+          
+          SOURCE="$GITHUB_WORKSPACE/source"
+          ENGINE="$SOURCE/fresh-port/20-touchHLE-src/touchHLE"
+          OUT="$GITHUB_WORKSPACE/artifacts"
+          mkdir -p "$OUT"
+          test "$(git -C "$SOURCE" rev-parse HEAD)" = "637105ff039cb839d7f85df1be5e44443b94783d"
+          
+          command -v cmake >/dev/null || brew install cmake
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-apple-ios --toolchain stable
+          export SDKROOT="$(xcrun --sdk iphoneos --show-sdk-path)"
+          export IPHONEOS_DEPLOYMENT_TARGET=15.0
+          export CMAKE_POLICY_VERSION_MINIMUM=3.5
+          export CMAKE_BUILD_PARALLEL_LEVEL=2
+          export CARGO_BUILD_JOBS=2
+          export CARGO_INCREMENTAL=0
+          export CARGO_TARGET_AARCH64_APPLE_IOS_RUSTFLAGS="-C link-arg=-ObjC"
+          unset MOLE_INTERP_TRACE
+          
+          {
+            git -C "$SOURCE" rev-parse HEAD
+            xcodebuild -version
+            xcrun --sdk iphoneos --show-sdk-version
+            cargo +stable --version
+            rustc +stable --version
+            cmake --version
+          } > "$OUT/build-environment.txt"
+          
+          python3 "$RUNNER_TEMP/moleworld_ios.py" prepare "$SOURCE"
+          cd "$ENGINE"
+          cargo +stable tree --locked --target aarch64-apple-ios \
+            --no-default-features --features static,cpu_interpreter \
+            > "$OUT/dependency-tree.txt"
+          if grep -q 'touchHLE_dynarmic_wrapper' "$OUT/dependency-tree.txt"; then
+            echo 'ERROR: JIT dependency unexpectedly enabled' >&2
+            exit 1
+          fi
+          cargo +stable build --release --locked --target aarch64-apple-ios \
+            --no-default-features --features static,cpu_interpreter --bin touchHLE
+          python3 "$RUNNER_TEMP/moleworld_ios.py" package "$SOURCE" --output "$OUT"
+          printf '%s\n' \
+            'MoleWorldHD-iPad-arm64-resign.ipa requires local signing with your own Apple account.' \
+            'CPU backend: interpreter, no JIT. Game version: 5.5.0.' \
+            'The build verifies package structure and ad-hoc signature, not iPad gameplay.' \
+            'Back up saves in Files before replacing or uninstalling the app.' \
+            'Source: https://github.com/moleworld-dev/MoleWorld-5.5.0-touchHLE-offline/tree/637105ff039cb839d7f85df1be5e44443b94783d' \
+            'Local changes are supplied as personal-ipad.patch; upstream code licenses remain applicable.' \
+            > "$OUT/READ-ME.txt"
+
+      - name: Downloadable IPA and verification report
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: MoleWorldHD-iPad-arm64
+          path: artifacts/
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
